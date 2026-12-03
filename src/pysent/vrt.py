@@ -16,7 +16,7 @@ once here, exactly as the GeoTIFF path computes them, and baked in:
     already in UTM; 20 m bands are read at 10 m by nearest neighbour, as the
     GeoTIFF path does). Each band's percentile/gamma curve becomes a ``<LUT>``
     into ``[1, 255]``, 0 staying NoData. Zoomed out, GDAL reads the JPEG 2000
-    resolution levels, so no overviews are needed. Writes only the VRT. An NBS
+    resolution levels; no overviews are written. Writes only the VRT. An NBS
     netCDF works as the source too, its half-pixel coordinate shift undone.
 
 ``build_sentinel_s2_all_bands_vrt``
@@ -55,7 +55,8 @@ from __future__ import annotations
 import math
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -437,7 +438,8 @@ def _s2_ranges(
         gdal.Unlink(stats_path)
 
 
-def _s2_stamp(method: str, percentiles, gamma: float, target_epsg, resolution: float, classes) -> dict[str, str]:
+def _s2_stamp(method: str, percentiles, gamma: float, target_epsg, resolution: float, classes,
+              overview_factors: tuple[int, int] | None = None) -> dict[str, str]:
     stamp = provenance(
         stretch_method=method,
         stretch_percentiles=tuple(percentiles) if method == "percentile" else None,
@@ -447,6 +449,7 @@ def _s2_stamp(method: str, percentiles, gamma: float, target_epsg, resolution: f
         preset="full",
         output=VRT_OUTPUT,
         cloud_mask=classes or None,
+        overview_factors=overview_factors,
     )
     stamp.pop("TIFFTAG_SOFTWARE", None)  # a TIFF tag means nothing in a VRT
     return stamp
@@ -484,6 +487,207 @@ def _s2_add_stretched_band(
     _sub(source, "LUT", _step_lut(np.arange(1, 65536), lut[1:]))
     if mask is not None:
         _s2_add_mask_source(element, mask, width, height, classes, full_resolution=False)
+
+
+# The optional external overview of an S2 VRT (``<name>.vrt.ovr``): two levels, the
+# first with this pixel size in metres (x8 of a 10 m grid, x4 of a 20 m one).
+S2_VRT_OVERVIEW_RESOLUTION = 80.0
+
+
+def _s2_overview_requested(value: object) -> bool:
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    raise ValueError(f"overviews is True or False, not {value!r}")
+
+
+def _s2_overview_factors(resolution: float) -> tuple[int, int]:
+    first = max(2, round(S2_VRT_OVERVIEW_RESOLUTION / resolution))
+    return first, 2 * first
+
+
+def _s2_overview_read_size(width: int, height: int, factor: int) -> tuple[int, int]:
+    """Columns and rows a source is read at: one halving finer than the first overview."""
+    return math.ceil(2 * width / factor), math.ceil(2 * height / factor)
+
+
+@contextmanager
+def _s2_whole_file(path: str) -> Iterator[str]:
+    """``path``, or a copy in memory when the zip holds it compressed.
+
+    The decoder goes back to the codestream's start for every tile, and each
+    backward seek in a deflated member inflates it again from there.
+    """
+    from .thumbnail import _copy_to_memory, _deflated
+
+    if not _deflated(path):
+        yield path
+        return
+    copy = _copy_to_memory(path)
+    try:
+        yield copy
+    finally:
+        gdal.Unlink(copy)
+
+
+def _s2_read_reduced(path: str, cols: int, rows: int) -> np.ndarray:
+    """The file as ``rows`` x ``cols``, from its coarsest resolution level at least that large, nearest."""
+    with _s2_whole_file(path) as name, gdal_errors():
+        dataset = gdal.Open(name, gdal.GA_ReadOnly)
+        band = dataset.GetRasterBand(1)
+        level = -1
+        for index in range(band.GetOverviewCount()):
+            if band.GetOverview(index).XSize >= cols and band.GetOverview(index).YSize >= rows:
+                level = index
+        band = None
+        if level >= 0:
+            dataset = gdal.OpenEx(name, open_options=[f"OVERVIEW_LEVEL={level}"])
+        data = dataset.GetRasterBand(1).ReadAsArray(buf_xsize=cols, buf_ysize=rows)
+        dataset = None
+    return data
+
+
+def _s2_halve(data: np.ndarray) -> np.ndarray:
+    """The mean of each 2x2 block of a Byte array, 0 (NoData) left out, halves rounded up."""
+    height, width = (data.shape[0] + 1) // 2, (data.shape[1] + 1) // 2
+    out = np.empty((height, width), dtype=np.uint8)
+    for top in range(0, height, 256):
+        block = data[2 * top:2 * (top + 256)]
+        rows = (block.shape[0] + 1) // 2
+        block = np.pad(block, ((0, 2 * rows - block.shape[0]), (0, 2 * width - block.shape[1])))
+        block = block.reshape(rows, 2, width, 2)
+        total = block.sum(axis=(1, 3), dtype=np.uint16)
+        count = np.count_nonzero(block, axis=(1, 3)).astype(np.uint16)
+        out[top:top + rows] = (total + count // 2) // np.maximum(count, 1)
+    return out
+
+
+def _s2_overview_levels(fine: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The two overview levels, from the encoded bytes at the size the sources were read at."""
+    first = _s2_halve(fine)
+    return first, _s2_halve(first)
+
+
+def _s2_overview_file(
+    levels: Sequence[tuple[np.ndarray, np.ndarray]],
+    overview_path: Path,
+    palette: np.ndarray | None = None,
+) -> None:
+    """Write the VRT's external overview file: per band its two levels, DEFLATE, band interleaved."""
+    height, width = levels[0][0].shape
+    scratch = f"/vsimem/pysent_s2_ovr_{uuid.uuid4().hex}.tif"
+    options = ["INTERLEAVE=BAND", "TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256"]
+    if palette is None:
+        options.append("PHOTOMETRIC=MINISBLACK")
+    try:
+        with gdal_errors():
+            driver = gdal.GetDriverByName("GTiff")
+            memory = driver.Create(scratch, width, height, len(levels), gdal.GDT_Byte, options)
+            for position, (first, _) in enumerate(levels, start=1):
+                band = memory.GetRasterBand(position)
+                if palette is not None:
+                    table = gdal.ColorTable()
+                    for entry, color in enumerate(palette):
+                        table.SetColorEntry(entry, tuple(int(value) for value in color))
+                    band.SetColorTable(table)
+                band.SetNoDataValue(0)
+                band.WriteArray(first)
+            memory.BuildOverviews("NONE", [2])  # allocates the second level; it is filled below
+            for position, (_, second) in enumerate(levels, start=1):
+                memory.GetRasterBand(position).GetOverview(0).WriteArray(second)
+            memory.FlushCache()
+            creation = options + ["COPY_SRC_OVERVIEWS=YES", "COMPRESS=DEFLATE", "PREDICTOR=2"]
+            with atomic_output(overview_path) as partial:
+                copied = driver.CreateCopy(str(partial), memory, options=creation)
+                if copied is None:
+                    raise RuntimeError(f"Unable to write {overview_path.name}")
+                copied = None
+            band = memory = None
+    finally:
+        if gdal.VSIStatL(scratch) is not None:
+            gdal.Unlink(scratch)
+
+
+def _s2_stretched_overviews(
+    bands: list[dict[str, Any]],
+    ranges: Sequence[tuple[float, float]],
+    gamma: float,
+    grid: tuple[int, int, tuple[float, ...], str],
+    mask: dict[str, Any] | None,
+    classes: Sequence[int],
+    factor: int,
+    workers: int,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Each band's overview levels: read reduced, stretched (and masked) as the VRT does, then averaged."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .s2 import _stretch_lut
+
+    cols, rows = _s2_overview_read_size(grid[0], grid[1], factor)
+    masked = None if mask is None else np.isin(_s2_read_reduced(mask["file"], cols, rows), list(classes))
+
+    def one(index: int) -> tuple[np.ndarray, np.ndarray]:
+        low, high = ranges[index]
+        fine = _stretch_lut(low, high, gamma, 65536, 0)[_s2_read_reduced(bands[index]["file"], cols, rows)]
+        if masked is not None:
+            fine[masked] = 0
+        return _s2_overview_levels(fine)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(bands)))) as pool:
+        return list(pool.map(one, range(len(bands))))
+
+
+def _s2_index_overviews(
+    bands: list[dict[str, Any]],
+    offsets: Sequence[float],
+    grid: tuple[int, int, tuple[float, ...], str],
+    factor: int,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The paletted index's overview levels: the index of the reduced bands, encoded, then averaged."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ._runtime import available_cpus
+
+    cols, rows = _s2_overview_read_size(grid[0], grid[1], factor)
+    with ThreadPoolExecutor(max_workers=max(1, min(available_cpus(), 2))) as pool:
+        first, second = pool.map(lambda band: _s2_read_reduced(band["file"], cols, rows), bands)
+    fine = np.empty((rows, cols), dtype=np.uint8)
+    floor = S2_INDEX_REFLECTANCE_FLOOR
+    for top in range(0, rows, 512):
+        a, b = first[top:top + 512], second[top:top + 512]
+        ra = np.maximum(a + float(offsets[0]), floor)
+        rb = np.maximum(b + float(offsets[1]), floor)
+        # As the VRT computes it: the index held as Float32, then encoded.
+        index = ((ra - rb) / (ra + rb)).astype(np.float32).astype(np.float64)
+        value = np.floor(1 + (index + 1) * 127 + 0.5).astype(np.uint8)
+        value[(a == 0) | (b == 0)] = 0
+        fine[top:top + 512] = value
+    return [_s2_overview_levels(fine)]
+
+
+def _s2_publish(
+    root: ET.Element,
+    final_path: Path,
+    levels: Sequence[tuple[np.ndarray, np.ndarray]] | None,
+    palette: np.ndarray | None = None,
+) -> list[str]:
+    """Write the VRT, with its overview file when ``levels`` are given; returns the sidecars.
+
+    Without ``levels``, an overview left at that name by an earlier build is
+    removed: GDAL would read it as this VRT's.
+    """
+    overview_path = final_path.with_name(final_path.name + ".ovr")
+    if levels is None:
+        _write_vrt(root, final_path)
+        overview_path.unlink(missing_ok=True)
+        return []
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _s2_overview_file(levels, overview_path, palette)
+        _write_vrt(root, final_path)
+    except BaseException:
+        overview_path.unlink(missing_ok=True)
+        raise
+    return [str(overview_path)]
 
 
 def _s2_stretch_report(ranges, method: str, percentiles, gamma: float) -> dict[str, Any]:
@@ -545,6 +749,8 @@ def build_sentinel_s2_vrt(
     else:
         product_name = "_".join(str(band).lower() for band in product)
         band_names = normalize_sentinel_s2_product_map({product_name: list(product)})[product_name]
+    if _s2_overview_requested((processing_options or {}).get("overviews")):
+        raise ValueError("overviews are written by the all-bands and index VRT builders")
     percentiles, method, gamma = _s2_resolve_options(processing_options)
     classes = resolve_sentinel_s2_cloud_mask((processing_options or {}).get("cloud_mask"))
 
@@ -598,9 +804,23 @@ def build_sentinel_s2_all_bands_vrt(
     ``processing_options`` take the stretch options and ``cloud_mask`` of
     :func:`build_sentinel_s2_vrt`, and ``workers`` (default: the CPUs, at
     most one per band) for the threads that read the scene statistics, the
-    whole cost of the call.
+    whole cost of the call without overviews.
 
-    Only ``output_path`` (ending in ``.vrt``) is written. Returns ``path``,
+    ``processing_options["overviews"] = True`` (off by default, SAFE products
+    only) also writes ``<output_path>.ovr``, GDAL's external overviews of the
+    VRT, so that a whole-scene map is a lookup instead of a JPEG 2000 decode:
+    two levels, 80 m and 160 m pixels (x8 and x16), the stretched bytes. Each
+    band is read from its JPEG 2000 level one halving finer than the first,
+    stretched (and masked) as the VRT does, and averaged 2x2 with NoData left
+    out; the second level is the same average of the first. They replace the
+    sources' own levels as the VRT's overviews; finer than 80 m a read still
+    goes to the sources. The file is a few tens of MB and added roughly a
+    third to the time of the call on the two scenes measured. Without the
+    option, an ``.ovr`` an earlier build left at that name is removed.
+
+    Only ``output_path`` (ending in ``.vrt``) and that sidecar are written.
+    Returns ``path``, ``sidecar_paths`` (the ``.ovr``, or empty),
+    ``overview_factors`` (``None`` without it),
     ``bands`` (the band names in VRT order), ``band_index`` (name to 1-based
     VRT band), ``presets`` (each :data:`pysent.s2.S2_BAND_PRESETS` entry the
     product can show, as 1-based VRT bands, red first), ``target_epsg``,
@@ -616,19 +836,26 @@ def build_sentinel_s2_all_bands_vrt(
     processing = dict(processing_options or {})
     workers = processing.pop("workers", None)
     workers = max(1, int(workers)) if workers not in (None, "") else available_cpus()
+    overviews = _s2_overview_requested(processing.pop("overviews", None))
+    if overviews and _is_netcdf(input_dataset):
+        raise ValueError("overviews are built from the JPEG 2000 levels; pass the SAFE product, not a netCDF")
     percentiles, method, gamma = _s2_resolve_options(processing)
     classes = resolve_sentinel_s2_cloud_mask(processing.get("cloud_mask"))
 
     bands, mask, target_epsg, resolution = _s2_scene_bands(input_dataset, None, classes)
     grid = _s2_grid(bands, mask)
     ranges = _s2_ranges(bands, grid, mask, classes, method=method, percentiles=percentiles, workers=workers)
-    stamp = _s2_stamp(method, percentiles, gamma, target_epsg, resolution, classes)
+    factors = _s2_overview_factors(resolution) if overviews else None
+    stamp = _s2_stamp(method, percentiles, gamma, target_epsg, resolution, classes, factors)
 
     root = _dataset_element(grid[0], grid[1], grid[3], grid[2])
     _add_metadata(root, stamp)
     for position, (band, stretch_range) in enumerate(zip(bands, ranges), start=1):
         _s2_add_stretched_band(root, position, band, stretch_range, gamma, "Undefined", grid, mask, classes)
-    _write_vrt(root, final_path)
+    levels = None
+    if factors:
+        levels = _s2_stretched_overviews(bands, ranges, gamma, grid, mask, classes, factors[0], workers)
+    sidecars = _s2_publish(root, final_path, levels)
 
     names = [band["name"] for band in bands]
     band_index = {name: position for position, name in enumerate(names, start=1)}
@@ -642,6 +869,8 @@ def build_sentinel_s2_all_bands_vrt(
         },
         "path": str(final_path),
         "output_file": final_path.name,
+        "sidecar_paths": sidecars,
+        "overview_factors": list(factors) if factors else None,
         "target_epsg": target_epsg,
         "resolution": resolution,
         "width": grid[0],
@@ -828,7 +1057,17 @@ def build_sentinel_s2_index_vrt(
     A pixel where either band is NoData is NoData. A netCDF source is refused
     (its offsets are not known here); so is ``cloud_mask``.
 
-    Only ``output_path`` (ending in ``.vrt``) is written. Returns ``path``,
+    ``processing_options["overviews"] = True`` (off by default, the coloured
+    form only) also writes ``<output_path>.ovr``, two external overview levels
+    with 80 m and 160 m pixels (x8 and x16 of a 10 m index, x4 and x8 of
+    NDRE's 20 m grid): the index is computed from each band's JPEG 2000 level
+    one halving finer than the first, encoded, and the bytes averaged 2x2 with
+    NoData left out. Writing it reads the bands. Without the option nothing is
+    computed, and an ``.ovr`` an earlier build left at that name is removed.
+
+    Only ``output_path`` (ending in ``.vrt``) and that sidecar are written.
+    Returns ``path``, ``sidecar_paths`` (the ``.ovr``, or empty),
+    ``overview_factors`` (``None`` without it),
     ``index``, ``bands``, ``offsets`` (per band, as applied), ``values``
     (``True`` for the Float32 form), ``ramp`` (the stops, ``None`` for the
     values), ``encoding`` (how a byte maps to the index), ``target_epsg``,
@@ -846,6 +1085,9 @@ def build_sentinel_s2_index_vrt(
     ramp = processing.pop("ramp", None)
     if processing.pop("cloud_mask", None) not in (None, False):
         raise ValueError("cloud_mask is not supported for an index VRT")
+    overviews = _s2_overview_requested(processing.pop("overviews", None))
+    if overviews and values:
+        raise ValueError("overviews are written for the coloured index only, not for its values")
     if processing:
         raise ValueError(f"unknown processing options for an index VRT: {sorted(processing)}")
     if _is_netcdf(input_dataset):
@@ -860,6 +1102,7 @@ def build_sentinel_s2_index_vrt(
     grid = _s2_grid(bands, None)
     inner = _s2_index_values_root(bands, offsets, grid)
 
+    factors = _s2_overview_factors(resolution) if overviews else None
     stamp = provenance(
         index=name,
         index_formula=f"({band_names[0]} - {band_names[1]}) / ({band_names[0]} + {band_names[1]})",
@@ -869,6 +1112,7 @@ def build_sentinel_s2_index_vrt(
         target_epsg=target_epsg,
         target_resolution=float(resolution),
         output=VRT_OUTPUT,
+        overview_factors=factors,
     )
     stamp.pop("TIFFTAG_SOFTWARE", None)
 
@@ -899,7 +1143,8 @@ def build_sentinel_s2_index_vrt(
         _sub(source, "DstRect", xOff=0, yOff=0, xSize=width, ySize=height)
         _sub(source, "NODATA", "nan")
         _sub(source, "LUT", "-1:1,1:255")
-    _write_vrt(root, final_path)
+    levels = _s2_index_overviews(bands, offsets, grid, factors[0]) if factors else None
+    sidecars = _s2_publish(root, final_path, levels, palette)
 
     return {
         "index": name,
@@ -910,6 +1155,8 @@ def build_sentinel_s2_index_vrt(
         "encoding": None if values else {"nodata": 0, "min_value": 1, "max_value": 255, "min_index": -1.0, "max_index": 1.0},
         "path": str(final_path),
         "output_file": final_path.name,
+        "sidecar_paths": sidecars,
+        "overview_factors": list(factors) if factors else None,
         "target_epsg": target_epsg,
         "resolution": resolution,
         "width": grid[0],
