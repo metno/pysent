@@ -258,11 +258,16 @@ def _s2_band_element(
     """A plain band, or with a mask the product of the band and the mask's 0/1 lookup.
 
     ``mul`` is one of GDAL's built-in pixel functions: no Python runs on read.
+    A newer GDAL's ``mul`` (3.13.3 measured) leaves out an input equal to the
+    band's NoData, 0, which is also the mask's "masked": it would read the
+    unmasked value. ``propagateNoData`` makes any input at 0 give 0, the
+    product GDAL 3.8 computes, which ignores the argument.
     """
     if mask is None:
         return _sub(root, "VRTRasterBand", dataType=data_type, band=position)
     element = _sub(root, "VRTRasterBand", dataType=data_type, band=position, subClass="VRTDerivedRasterBand")
     _sub(element, "PixelFunctionType", "mul")
+    _sub(element, "PixelFunctionArguments", propagateNoData="true")
     _sub(element, "SourceTransferType", data_type)
     return element
 

@@ -160,6 +160,9 @@ def test_the_vrt_mask_is_the_gtiff_picture(tmp_path, l2a_scene, cloud_mask):
         # A built-in pixel function: the VRT needs no Python to be read.
         text = Path(result["path"]).read_text()
         assert "<PixelFunctionType>mul</PixelFunctionType>" in text and "PixelFunctionLanguage" not in text
+        # Without it GDAL 3.13's mul leaves out the mask's 0 (the band's NoData) and
+        # nothing is masked; this test's pixel comparison fails there, not on 3.8.
+        assert text.count('<PixelFunctionArguments propagateNoData="true"') == dataset.RasterCount
     else:
         assert result["cloud_mask"] is None and "VRTDerivedRasterBand" not in Path(result["path"]).read_text()
 
